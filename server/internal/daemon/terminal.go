@@ -497,6 +497,14 @@ func terminalSettingsArg(workDir string) string {
 				"Read(" + abs + "/**)",
 				"Edit(" + abs + "/**)",
 				"Write(" + abs + "/**)",
+				// Explicitly allow writes into .git — the "/**" glob above can
+				// skip the hidden .git dir, blocking git's index/HEAD/ref writes
+				// via the Write/Edit tools. Still physically inside the workspace
+				// folder, so the sandbox confinement is unchanged.
+				"Write(" + abs + "/.git/**)",
+				"Write(" + abs + "/**/.git/**)",
+				"Edit(" + abs + "/.git/**)",
+				"Edit(" + abs + "/**/.git/**)",
 				// Full git: never prompt or deny any git subcommand.
 				"Bash(git *)",
 			},

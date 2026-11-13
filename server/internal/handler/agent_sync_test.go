@@ -80,10 +80,10 @@ func TestReconcileSubagents_FileNewerPullsToDB(t *testing.T) {
 		}}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	// Bump file mtime, change body. Also bump the row's updated_at
-	// backwards so the file-newer check holds.
+	// Bump file mtime, change body. Seeding pins source_mtime to the row's
+	// updated_at, so rewind both so the file-newer check holds.
 	if _, err := testPool.Exec(context.Background(),
-		`UPDATE agent SET updated_at = $2 WHERE source_path = $1`,
+		`UPDATE agent SET updated_at = $2, source_mtime = $2 WHERE source_path = $1`,
 		"/tmp/.claude/agents/pull.md", old,
 	); err != nil {
 		t.Fatalf("rewind updated_at: %v", err)
@@ -122,10 +122,11 @@ func TestReconcileSubagents_DBNewerEmitsPushWrite(t *testing.T) {
 		}}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	// Simulate UI edit: bump updated_at past source_mtime.
+	// Simulate UI edit: bump updated_at past source_mtime. Seeding pins
+	// source_mtime to now, so reset it to the file's baseline first.
 	if _, err := testPool.Exec(context.Background(),
-		`UPDATE agent SET updated_at = $2, instructions = $3 WHERE source_path = $1`,
-		"/tmp/.claude/agents/push.md", baseline.Add(30*time.Minute), "ui-edited body",
+		`UPDATE agent SET source_mtime = $2, updated_at = $3, instructions = $4 WHERE source_path = $1`,
+		"/tmp/.claude/agents/push.md", baseline, baseline.Add(30*time.Minute), "ui-edited body",
 	); err != nil {
 		t.Fatalf("simulate ui edit: %v", err)
 	}
