@@ -1,0 +1,16 @@
+{
+  "title": "Terminal",
+  "description": "Abre una sesión interactiva de Claude Code en una máquina conectada.",
+  "pick_machine": "Elige una máquina",
+  "no_machines": "No hay máquinas en línea. Inicia el daemon de Multica en tu máquina para conectarte.",
+  "connecting": "Conectando…",
+  "connected": "Conectado",
+  "disconnected": "Desconectado",
+  "reconnect": "Reconectar",
+  "session_ended": "Sesión finalizada.",
+  "online": "en línea",
+  "offline": "sin conexión",
+  "unsupported": "Tu navegador no es compatible con el terminal.",
+  "enter_fullscreen": "Pantalla completa",
+  "exit_fullscreen": "Salir de pantalla completa"
+}

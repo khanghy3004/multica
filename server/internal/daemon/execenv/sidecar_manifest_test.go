@@ -115,7 +115,7 @@ func assertSnapshotEqual(t *testing.T, label string, want, got workdirSnapshot) 
 func runPrepareLikeCycle(t *testing.T, workDir, envRoot, provider string, ctx TaskContextForEnv) {
 	t.Helper()
 	manifest := &sidecarManifest{}
-	if err := writeContextFiles(workDir, provider, ctx, manifest); err != nil {
+	if _, err := writeContextFiles(workDir, provider, ctx, manifest); err != nil {
 		t.Fatalf("writeContextFiles(%s): %v", provider, err)
 	}
 	if err := writeSidecarManifest(envRoot, manifest); err != nil {
@@ -144,17 +144,27 @@ func runPrepareLikeCycle(t *testing.T, workDir, envRoot, provider string, ctx Ta
 // one — review the test diff before merging.
 var allFileBasedProviders = []string{
 	"claude",
+	"codebuddy",
 	"codex",
 	"copilot",
 	"opencode",
+	"codearts",
 	"openclaw",
 	"hermes",
 	"pi",
+	"omp",
 	"cursor",
 	"kimi",
+	"reasonix",
+	"dsh",
+	"dim",
+	"devin",
+	"zeroclaw",
 	"kiro",
 	"antigravity",
-	"gemini",
+	"qwen",
+	"qwenpaw",
+	"mcode",
 }
 
 // TestPrepareThenCleanupSidecarsRoundTripEmptyWorkdir is the headline
@@ -212,7 +222,7 @@ func TestPrepareThenCleanupSidecarsRoundTripEmptyWorkdir(t *testing.T) {
 func TestPrepareThenCleanupSidecarsPreservesUserSkillSibling(t *testing.T) {
 	t.Parallel()
 	// One representative case per provider that writes into a
-	// provider-native skill directory. Gemini and Hermes don't have a
+	// provider-native skill directory. Hermes doesn't have a
 	// native discovery path; they fall back to .agent_context/skills/,
 	// which is also covered (a user-created sibling under there should
 	// also survive). Codex is intentionally excluded — its workspace
@@ -224,16 +234,20 @@ func TestPrepareThenCleanupSidecarsPreservesUserSkillSibling(t *testing.T) {
 		userSkillFile string // path under userSkillRel
 	}{
 		{"claude", filepath.Join(".claude", "skills", "my-own"), "SKILL.md"},
+		{"codebuddy", filepath.Join(".codebuddy", "skills", "my-own"), "SKILL.md"},
 		{"copilot", filepath.Join(".github", "skills", "my-own"), "SKILL.md"},
 		{"opencode", filepath.Join(".opencode", "skills", "my-own"), "SKILL.md"},
 		{"openclaw", filepath.Join("skills", "my-own"), "SKILL.md"},
 		{"pi", filepath.Join(".pi", "skills", "my-own"), "SKILL.md"},
+		{"omp", filepath.Join(".omp", "skills", "my-own"), "SKILL.md"},
 		{"cursor", filepath.Join(".cursor", "skills", "my-own"), "SKILL.md"},
 		{"kimi", filepath.Join(".kimi", "skills", "my-own"), "SKILL.md"},
+		{"reasonix", filepath.Join(".reasonix", "skills", "my-own"), "SKILL.md"},
 		{"kiro", filepath.Join(".kiro", "skills", "my-own"), "SKILL.md"},
+		{"devin", filepath.Join(".devin", "skills", "my-own"), "SKILL.md"},
 		{"antigravity", filepath.Join(".agents", "skills", "my-own"), "SKILL.md"},
+		{"qwen", filepath.Join(".qwen", "skills", "my-own"), "SKILL.md"},
 		{"hermes", filepath.Join(".agent_context", "skills", "my-own"), "SKILL.md"},
-		{"gemini", filepath.Join(".agent_context", "skills", "my-own"), "SKILL.md"},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -289,13 +303,18 @@ func TestPrepareThenCleanupSidecarsPreservesUnrelatedUserFiles(t *testing.T) {
 		userFile string // path under workDir
 	}{
 		{"claude", filepath.Join(".claude", "settings.json")},
+		{"codebuddy", filepath.Join(".codebuddy", "settings.json")},
 		{"copilot", filepath.Join(".github", "CODEOWNERS")},
 		{"opencode", filepath.Join(".opencode", "config.json")},
 		{"pi", filepath.Join(".pi", "config.toml")},
+		{"omp", filepath.Join(".omp", "config.toml")},
 		{"cursor", filepath.Join(".cursor", "settings.json")},
 		{"kimi", filepath.Join(".kimi", "config.json")},
+		{"reasonix", filepath.Join(".reasonix", "config.toml")},
 		{"kiro", filepath.Join(".kiro", "config.json")},
+		{"devin", filepath.Join(".devin", "config.json")},
 		{"antigravity", filepath.Join(".agents", "config.json")},
+		{"qwen", filepath.Join(".qwen", "settings.json")},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -608,23 +627,30 @@ func TestSidecarManifestRoundTripJSON(t *testing.T) {
 // is fully cleaned up.
 //
 // Codex skills live under codex-home (not workdir), so the per-skill
-// collision branch doesn't apply to it. Gemini falls back to
+// collision branch doesn't apply to it. Hermes falls back to
 // .agent_context/skills/ same as the default; Hermes goes there too.
 var sameSlugSkillProviderCases = []struct {
 	provider string
 	skillDir string // relative path under workDir for the colliding slug
 }{
 	{"claude", filepath.Join(".claude", "skills", "issue-review")},
+	{"codebuddy", filepath.Join(".codebuddy", "skills", "issue-review")},
 	{"copilot", filepath.Join(".github", "skills", "issue-review")},
 	{"opencode", filepath.Join(".opencode", "skills", "issue-review")},
+	{"codearts", filepath.Join(".codeartsdoer", "skills", "issue-review")},
 	{"openclaw", filepath.Join("skills", "issue-review")},
 	{"pi", filepath.Join(".pi", "skills", "issue-review")},
+	{"omp", filepath.Join(".omp", "skills", "issue-review")},
 	{"cursor", filepath.Join(".cursor", "skills", "issue-review")},
 	{"kimi", filepath.Join(".kimi", "skills", "issue-review")},
+	{"reasonix", filepath.Join(".reasonix", "skills", "issue-review")},
+	{"dsh", filepath.Join(".dsh", "skills", "issue-review")},
 	{"kiro", filepath.Join(".kiro", "skills", "issue-review")},
+	{"devin", filepath.Join(".devin", "skills", "issue-review")},
 	{"antigravity", filepath.Join(".agents", "skills", "issue-review")},
+	{"muse", filepath.Join(".agents", "skills", "issue-review")},
+	{"qwen", filepath.Join(".qwen", "skills", "issue-review")},
 	{"hermes", filepath.Join(".agent_context", "skills", "issue-review")},
-	{"gemini", filepath.Join(".agent_context", "skills", "issue-review")},
 }
 
 // TestPrepareThenCleanupSidecarsSameSlugCollisionPerProvider is the
@@ -880,7 +906,7 @@ func TestPrepareThenCleanupSidecarsMultiSkillCollisionFreeAllocation(t *testing.
 	// landed at a NEW path under the same parent, AND the user's
 	// path is untouched.
 	manifest := &sidecarManifest{}
-	if err := writeContextFiles(workDir, "claude", TaskContextForEnv{
+	if _, err := writeContextFiles(workDir, "claude", TaskContextForEnv{
 		IssueID: "11111111-2222-3333-4444-555555555555",
 		AgentSkills: []SkillContextForEnv{
 			{Name: "Issue Review", Content: "Multica's version\n"},

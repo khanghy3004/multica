@@ -1,8 +1,14 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { Bot, Users } from "lucide-react";
+import { Bot, Users } from "@multica/ui/icons";
 import { cn } from "@multica/ui/lib/utils";
+import {
+  AVATAR_SIZE_PX,
+  DEFAULT_AVATAR_SIZE,
+  type AvatarSize,
+} from "@multica/ui/lib/avatar-size";
+import { parseAvatarEmoji } from "@multica/ui/lib/avatar-emoji";
 import { MulticaIcon } from "./multica-icon";
 
 interface ActorAvatarProps {
@@ -12,7 +18,7 @@ interface ActorAvatarProps {
   isAgent?: boolean;
   isSystem?: boolean;
   isSquad?: boolean;
-  size?: number;
+  size?: AvatarSize;
   className?: string;
 }
 
@@ -23,30 +29,48 @@ function ActorAvatar({
   isAgent,
   isSystem,
   isSquad,
-  size = 20,
+  size = DEFAULT_AVATAR_SIZE,
   className,
 }: ActorAvatarProps) {
   const [imgError, setImgError] = useState(false);
+  // A control that fixes its own content size (e.g. a toolbar pill) sets
+  // `--avatar-slot-size`; it wins over `size` so the avatar can't outgrow the
+  // control. A CSS variable rather than React context: it follows the DOM, so
+  // hover cards portaled out of the control keep their own avatar sizes.
+  const diameter = `var(--avatar-slot-size, ${AVATAR_SIZE_PX[size]}px)`;
+  const scaled = (ratio: number) => `calc(${diameter} * ${ratio})`;
+  const emoji = parseAvatarEmoji(avatarUrl);
 
   useEffect(() => {
     setImgError(false);
   }, [avatarUrl]);
 
+  // Every actor — member, agent, squad, or system — renders as a circle. This
+  // is the single source of truth for avatar shape; the upload editors mirror
+  // it (packages/views/common/avatar-upload-control.tsx).
   return (
     <div
       data-slot="avatar"
       className={cn(
         "inline-flex shrink-0 items-center justify-center font-medium overflow-hidden",
-        // Squads (a group, non-human) get a square tile so they don't read as
-        // a single person; everyone else stays round.
-        isSquad ? "rounded-md" : "rounded-full",
-        (!avatarUrl || imgError) && "bg-muted text-muted-foreground",
-        className
+        (!avatarUrl || emoji || imgError) && "bg-muted text-muted-foreground",
+        className,
+        // rounded-full stays last so a call-site `className` can never override
+        // the circle — avatar shape is a hard invariant, not a per-site choice.
+        "rounded-full"
       )}
-      style={{ width: size, height: size, fontSize: size * 0.45 }}
-      title={name}
+      style={{ width: diameter, height: diameter, fontSize: scaled(0.45) }}
     >
-      {avatarUrl && !imgError ? (
+      {emoji ? (
+        <span
+          role="img"
+          aria-label={name}
+          className="select-none leading-none"
+          style={{ fontSize: scaled(0.58) }}
+        >
+          {emoji}
+        </span>
+      ) : avatarUrl && !imgError ? (
         <img
           src={avatarUrl}
           alt={name}
@@ -54,11 +78,12 @@ function ActorAvatar({
           onError={() => setImgError(true)}
         />
       ) : isSystem ? (
-        <MulticaIcon noSpin style={{ width: size * 0.55, height: size * 0.55 }} />
+        // `size` only sets the edge thickness; the slot decides the rendered size.
+        <MulticaIcon shape="circle" size={AVATAR_SIZE_PX[size]} style={{ width: "100%", height: "100%" }} />
       ) : isAgent ? (
-        <Bot style={{ width: size * 0.55, height: size * 0.55 }} />
+        <Bot style={{ width: scaled(0.55), height: scaled(0.55) }} />
       ) : isSquad ? (
-        <Users style={{ width: size * 0.55, height: size * 0.55 }} />
+        <Users style={{ width: scaled(0.55), height: scaled(0.55) }} />
       ) : (
         initials
       )}

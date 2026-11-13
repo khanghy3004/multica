@@ -30,8 +30,28 @@ func (q *Queries) ArchiveAllInbox(ctx context.Context, arg ArchiveAllInboxParams
 }
 
 const archiveAllReadInbox = `-- name: ArchiveAllReadInbox :execrows
-UPDATE inbox_item SET archived = true
-WHERE workspace_id = $1 AND recipient_type = 'member' AND recipient_id = $2 AND read = true AND archived = false
+WITH newest_groups AS (
+    SELECT DISTINCT ON (COALESCE(i.issue_id, i.id))
+           COALESCE(i.issue_id, i.id) AS group_id,
+           i.read
+    FROM inbox_item i
+    WHERE i.workspace_id = $1
+      AND i.recipient_type = 'member'
+      AND i.recipient_id = $2
+      AND i.archived = false
+    ORDER BY COALESCE(i.issue_id, i.id), i.created_at DESC, i.id DESC
+), read_groups AS (
+    SELECT group_id
+    FROM newest_groups
+    WHERE read = true
+)
+UPDATE inbox_item i SET archived = true
+FROM read_groups selected
+WHERE i.workspace_id = $1
+  AND i.recipient_type = 'member'
+  AND i.recipient_id = $2
+  AND i.archived = false
+  AND COALESCE(i.issue_id, i.id) = selected.group_id
 `
 
 type ArchiveAllReadInboxParams struct {
@@ -39,6 +59,11 @@ type ArchiveAllReadInboxParams struct {
 	RecipientID pgtype.UUID `json:"recipient_id"`
 }
 
+// "Read" is the state of the one issue row the inbox renders: the newest
+// active notification in that issue group. Archive every row in groups whose
+// newest row is read, and leave an unread group wholly untouched. Updating raw
+// read rows instead makes an older unread sibling reappear after the newest
+// row is archived (and can archive an older read sibling under an unread row).
 func (q *Queries) ArchiveAllReadInbox(ctx context.Context, arg ArchiveAllReadInboxParams) (int64, error) {
 	result, err := q.db.Exec(ctx, archiveAllReadInbox, arg.WorkspaceID, arg.RecipientID)
 	if err != nil {
@@ -50,16 +75,21 @@ func (q *Queries) ArchiveAllReadInbox(ctx context.Context, arg ArchiveAllReadInb
 const archiveCompletedInbox = `-- name: ArchiveCompletedInbox :execrows
 UPDATE inbox_item i SET archived = true
 WHERE i.workspace_id = $1 AND i.recipient_type = 'member' AND i.recipient_id = $2 AND i.archived = false
-  AND i.issue_id IN (SELECT id FROM issue WHERE status IN ('done', 'cancelled'))
+  AND i.issue_id IN (
+    SELECT id FROM issue
+    WHERE workspace_id = $1
+      AND status = ANY($3::text[])
+  )
 `
 
 type ArchiveCompletedInboxParams struct {
-	WorkspaceID pgtype.UUID `json:"workspace_id"`
-	RecipientID pgtype.UUID `json:"recipient_id"`
+	WorkspaceID        pgtype.UUID `json:"workspace_id"`
+	RecipientID        pgtype.UUID `json:"recipient_id"`
+	TerminalStatusKeys []string    `json:"terminal_status_keys"`
 }
 
 func (q *Queries) ArchiveCompletedInbox(ctx context.Context, arg ArchiveCompletedInboxParams) (int64, error) {
-	result, err := q.db.Exec(ctx, archiveCompletedInbox, arg.WorkspaceID, arg.RecipientID)
+	result, err := q.db.Exec(ctx, archiveCompletedInbox, arg.WorkspaceID, arg.RecipientID, arg.TerminalStatusKeys)
 	if err != nil {
 		return 0, err
 	}
@@ -131,7 +161,7 @@ func (q *Queries) ArchiveInboxByIssueAndType(ctx context.Context, arg ArchiveInb
 const archiveInboxItem = `-- name: ArchiveInboxItem :one
 UPDATE inbox_item SET archived = true
 WHERE id = $1
-RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details
+RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section
 `
 
 func (q *Queries) ArchiveInboxItem(ctx context.Context, id pgtype.UUID) (InboxItem, error) {
@@ -153,6 +183,7 @@ func (q *Queries) ArchiveInboxItem(ctx context.Context, id pgtype.UUID) (InboxIt
 		&i.ActorType,
 		&i.ActorID,
 		&i.Details,
+		&i.Section,
 	)
 	return i, err
 }
@@ -175,13 +206,71 @@ func (q *Queries) CountUnreadInbox(ctx context.Context, arg CountUnreadInboxPara
 	return count, err
 }
 
+const countUnreadInboxByWorkspace = `-- name: CountUnreadInboxByWorkspace :many
+SELECT newest.workspace_id, count(*) AS count
+FROM (
+    SELECT DISTINCT ON (i.workspace_id, COALESCE(i.issue_id, i.id))
+        i.workspace_id, i.read
+    FROM inbox_item i
+    JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = i.recipient_id
+    WHERE i.recipient_type = 'member'
+      AND i.recipient_id = $1
+      AND i.archived = false
+    ORDER BY i.workspace_id, COALESCE(i.issue_id, i.id), i.created_at DESC
+) newest
+WHERE newest.read = false
+GROUP BY newest.workspace_id
+`
+
+type CountUnreadInboxByWorkspaceRow struct {
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	Count       int64       `json:"count"`
+}
+
+// Per-workspace unread inbox counts for a recipient member, matching the
+// inbox UI's deduplicated view: notifications are grouped per issue
+// (Linear-style, one row per issue) and an issue counts as unread only when
+// its NEWEST non-archived item is unread. Opening an issue reads the whole
+// group now (MUL-8618), but rows read before that read only the newest item,
+// so counting raw unread rows would keep those older siblings alive and light
+// the switcher dot for a workspace whose inbox the user sees as empty
+// (MUL-3695). Items without an issue group on their own id. The
+// member join keeps counts scoped to workspaces the user still belongs to,
+// so a stale item left behind in a workspace the user has since left cannot
+// light the dot.
+func (q *Queries) CountUnreadInboxByWorkspace(ctx context.Context, recipientID pgtype.UUID) ([]CountUnreadInboxByWorkspaceRow, error) {
+	rows, err := q.db.Query(ctx, countUnreadInboxByWorkspace, recipientID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountUnreadInboxByWorkspaceRow{}
+	for rows.Next() {
+		var i CountUnreadInboxByWorkspaceRow
+		if err := rows.Scan(&i.WorkspaceID, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const createInboxItem = `-- name: CreateInboxItem :one
 INSERT INTO inbox_item (
     workspace_id, recipient_type, recipient_id,
     type, severity, issue_id, title, body,
-    actor_type, actor_id, details
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details
+    actor_type, actor_id, details, id
+)
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::uuid, gen_random_uuid())
+WHERE ($2::text = 'member' AND EXISTS (
+    SELECT 1 FROM member WHERE workspace_id = $1 AND user_id = $3
+)) OR ($2::text = 'agent' AND EXISTS (
+    SELECT 1 FROM agent WHERE workspace_id = $1 AND id = $3
+))
+RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section
 `
 
 type CreateInboxItemParams struct {
@@ -196,8 +285,11 @@ type CreateInboxItemParams struct {
 	ActorType     pgtype.Text `json:"actor_type"`
 	ActorID       pgtype.UUID `json:"actor_id"`
 	Details       []byte      `json:"details"`
+	ID            pgtype.UUID `json:"id"`
 }
 
+// A missing recipient is a quiet skip (pgx.ErrNoRows), not a delivery failure.
+// Check the insertion snapshot without adding recipient row locks.
 func (q *Queries) CreateInboxItem(ctx context.Context, arg CreateInboxItemParams) (InboxItem, error) {
 	row := q.db.QueryRow(ctx, createInboxItem,
 		arg.WorkspaceID,
@@ -211,6 +303,7 @@ func (q *Queries) CreateInboxItem(ctx context.Context, arg CreateInboxItemParams
 		arg.ActorType,
 		arg.ActorID,
 		arg.Details,
+		arg.ID,
 	)
 	var i InboxItem
 	err := row.Scan(
@@ -229,12 +322,13 @@ func (q *Queries) CreateInboxItem(ctx context.Context, arg CreateInboxItemParams
 		&i.ActorType,
 		&i.ActorID,
 		&i.Details,
+		&i.Section,
 	)
 	return i, err
 }
 
 const getInboxItem = `-- name: GetInboxItem :one
-SELECT id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details FROM inbox_item
+SELECT id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section FROM inbox_item
 WHERE id = $1
 `
 
@@ -257,12 +351,13 @@ func (q *Queries) GetInboxItem(ctx context.Context, id pgtype.UUID) (InboxItem, 
 		&i.ActorType,
 		&i.ActorID,
 		&i.Details,
+		&i.Section,
 	)
 	return i, err
 }
 
 const getInboxItemInWorkspace = `-- name: GetInboxItemInWorkspace :one
-SELECT id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details FROM inbox_item
+SELECT id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section FROM inbox_item
 WHERE id = $1 AND workspace_id = $2
 `
 
@@ -290,13 +385,156 @@ func (q *Queries) GetInboxItemInWorkspace(ctx context.Context, arg GetInboxItemI
 		&i.ActorType,
 		&i.ActorID,
 		&i.Details,
+		&i.Section,
 	)
 	return i, err
 }
 
+const listArchivedInboxItems = `-- name: ListArchivedInboxItems :many
+WITH eligible_archived AS MATERIALIZED (
+    SELECT i.id,
+           COALESCE(i.issue_id, i.id) AS group_id,
+           i.created_at,
+           i.details
+    FROM inbox_item i
+    WHERE i.workspace_id = $1
+      AND i.recipient_type = $2
+      AND i.recipient_id = $3
+      AND i.archived = true
+      AND (i.issue_id IS NULL OR NOT EXISTS (
+          SELECT 1
+          FROM inbox_item active
+          WHERE active.workspace_id = i.workspace_id
+            AND active.recipient_type = i.recipient_type
+            AND active.recipient_id = i.recipient_id
+            AND active.issue_id = i.issue_id
+            AND active.archived = false
+      ))
+), newest_groups AS (
+    SELECT DISTINCT ON (group_id)
+           group_id,
+           id AS newest_id,
+           created_at AS newest_created_at
+    FROM eligible_archived
+    ORDER BY group_id, created_at DESC, id DESC
+), limited_groups AS (
+    SELECT group_id, newest_id
+    FROM newest_groups
+    ORDER BY newest_created_at DESC, newest_id DESC
+    LIMIT 200
+), comment_anchors AS (
+    SELECT DISTINCT ON (archived.group_id)
+           archived.group_id,
+           archived.id
+    FROM eligible_archived archived
+    JOIN limited_groups selected USING (group_id)
+    WHERE NULLIF(archived.details->>'comment_id', '') IS NOT NULL
+    ORDER BY archived.group_id, archived.created_at DESC, archived.id DESC
+), selected_ids AS (
+    SELECT newest_id AS id FROM limited_groups
+    UNION
+    SELECT id FROM comment_anchors
+)
+SELECT i.id, i.workspace_id, i.recipient_type, i.recipient_id, i.type, i.severity, i.issue_id, i.title, i.body, i.read, i.archived, i.created_at, i.actor_type, i.actor_id, i.details, i.section,
+       iss.status AS issue_status,
+       iss.priority AS issue_priority
+FROM inbox_item i
+JOIN selected_ids selected ON selected.id = i.id
+LEFT JOIN issue iss ON iss.id = i.issue_id
+ORDER BY i.created_at DESC, i.id DESC
+`
+
+type ListArchivedInboxItemsParams struct {
+	WorkspaceID   pgtype.UUID `json:"workspace_id"`
+	RecipientType string      `json:"recipient_type"`
+	RecipientID   pgtype.UUID `json:"recipient_id"`
+}
+
+type ListArchivedInboxItemsRow struct {
+	ID            pgtype.UUID        `json:"id"`
+	WorkspaceID   pgtype.UUID        `json:"workspace_id"`
+	RecipientType string             `json:"recipient_type"`
+	RecipientID   pgtype.UUID        `json:"recipient_id"`
+	Type          string             `json:"type"`
+	Severity      string             `json:"severity"`
+	IssueID       pgtype.UUID        `json:"issue_id"`
+	Title         string             `json:"title"`
+	Body          pgtype.Text        `json:"body"`
+	Read          bool               `json:"read"`
+	Archived      bool               `json:"archived"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	ActorType     pgtype.Text        `json:"actor_type"`
+	ActorID       pgtype.UUID        `json:"actor_id"`
+	Details       []byte             `json:"details"`
+	Section       pgtype.Text        `json:"section"`
+	IssueStatus   pgtype.Text        `json:"issue_status"`
+	IssuePriority pgtype.Text        `json:"issue_priority"`
+}
+
+// Archived counterpart of ListInboxItems, backing the inbox's "Archived"
+// sub-view (MUL-3736).
+//
+// An issue whose group still has an active row is excluded: archiving is
+// issue-level, so a NEW notification on an already-archived issue leaves the
+// old archived rows in place alongside the fresh active one. The issue belongs
+// in the main inbox at that point, and the two lists must stay mutually
+// exclusive per issue group — otherwise the same issue renders in both. The
+// exclusion lives here rather than in the client so neither list depends on
+// the other's cache being loaded. Items without an issue_id group on their own
+// id and can never have an active sibling, hence the IS NULL short-circuit.
+//
+// LIMIT applies to ISSUE GROUPS, not raw notification rows. Applying it after
+// the final SELECT lets one noisy issue consume all 200 rows and hide other
+// archived issues, which makes both the visible list and its count too small.
+// The response stays bounded at two rows per group: the newest row the UI
+// renders plus, when different, the newest row carrying a comment anchor. The
+// client already merges those two rows while deduplicating, preserving direct
+// comment landing without sending every historical notification in the group.
+// Keep the materialized working set narrow: full row data is joined only for
+// the final selected ids, not copied for every archived notification scanned.
+func (q *Queries) ListArchivedInboxItems(ctx context.Context, arg ListArchivedInboxItemsParams) ([]ListArchivedInboxItemsRow, error) {
+	rows, err := q.db.Query(ctx, listArchivedInboxItems, arg.WorkspaceID, arg.RecipientType, arg.RecipientID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListArchivedInboxItemsRow{}
+	for rows.Next() {
+		var i ListArchivedInboxItemsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.RecipientType,
+			&i.RecipientID,
+			&i.Type,
+			&i.Severity,
+			&i.IssueID,
+			&i.Title,
+			&i.Body,
+			&i.Read,
+			&i.Archived,
+			&i.CreatedAt,
+			&i.ActorType,
+			&i.ActorID,
+			&i.Details,
+			&i.Section,
+			&i.IssueStatus,
+			&i.IssuePriority,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listInboxItems = `-- name: ListInboxItems :many
-SELECT i.id, i.workspace_id, i.recipient_type, i.recipient_id, i.type, i.severity, i.issue_id, i.title, i.body, i.read, i.archived, i.created_at, i.actor_type, i.actor_id, i.details,
-       iss.status as issue_status
+SELECT i.id, i.workspace_id, i.recipient_type, i.recipient_id, i.type, i.severity, i.issue_id, i.title, i.body, i.read, i.archived, i.created_at, i.actor_type, i.actor_id, i.details, i.section,
+       iss.status AS issue_status,
+       iss.priority AS issue_priority
 FROM inbox_item i
 LEFT JOIN issue iss ON iss.id = i.issue_id
 WHERE i.workspace_id = $1 AND i.recipient_type = $2 AND i.recipient_id = $3 AND i.archived = false
@@ -325,7 +563,9 @@ type ListInboxItemsRow struct {
 	ActorType     pgtype.Text        `json:"actor_type"`
 	ActorID       pgtype.UUID        `json:"actor_id"`
 	Details       []byte             `json:"details"`
+	Section       pgtype.Text        `json:"section"`
 	IssueStatus   pgtype.Text        `json:"issue_status"`
+	IssuePriority pgtype.Text        `json:"issue_priority"`
 }
 
 func (q *Queries) ListInboxItems(ctx context.Context, arg ListInboxItemsParams) ([]ListInboxItemsRow, error) {
@@ -353,7 +593,9 @@ func (q *Queries) ListInboxItems(ctx context.Context, arg ListInboxItemsParams) 
 			&i.ActorType,
 			&i.ActorID,
 			&i.Details,
+			&i.Section,
 			&i.IssueStatus,
+			&i.IssuePriority,
 		); err != nil {
 			return nil, err
 		}
@@ -384,11 +626,34 @@ func (q *Queries) MarkAllInboxRead(ctx context.Context, arg MarkAllInboxReadPara
 }
 
 const markInboxRead = `-- name: MarkInboxRead :one
-UPDATE inbox_item SET read = true
-WHERE id = $1
-RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details
+WITH target AS (
+    SELECT t.workspace_id, t.recipient_type, t.recipient_id, t.issue_id
+    FROM inbox_item t
+    WHERE t.id = $1 AND t.issue_id IS NOT NULL
+), siblings AS (
+    UPDATE inbox_item s SET read = true
+    FROM target
+    WHERE s.workspace_id = target.workspace_id
+      AND s.recipient_type = target.recipient_type
+      AND s.recipient_id = target.recipient_id
+      AND s.issue_id = target.issue_id
+      AND s.archived = false AND s.read = false
+      AND s.id <> $1
+)
+UPDATE inbox_item AS item SET read = true
+WHERE item.id = $1
+RETURNING item.id, item.workspace_id, item.recipient_type, item.recipient_id, item.type, item.severity, item.issue_id, item.title, item.body, item.read, item.archived, item.created_at, item.actor_type, item.actor_id, item.details, item.section
 `
 
+// Opening a row in the inbox opens its issue, so it reads every active unread
+// row on that issue, not just the one shown (MUL-8618). The inbox renders one
+// row per issue carrying its newest item; reading only that item left older
+// unread siblings (an assignment under a later comment) unread for good, out of
+// sight. This is the same rule as MarkInboxReadByIssue, which reads an issue
+// opened outside the inbox. The item itself is read whether or not it is
+// archived; its siblings only while active, as in MarkInboxReadByIssue, which
+// keeps the probe on the partial index idx_inbox_active_by_issue. Items without
+// an issue are their own group.
 func (q *Queries) MarkInboxRead(ctx context.Context, id pgtype.UUID) (InboxItem, error) {
 	row := q.db.QueryRow(ctx, markInboxRead, id)
 	var i InboxItem
@@ -408,6 +673,133 @@ func (q *Queries) MarkInboxRead(ctx context.Context, id pgtype.UUID) (InboxItem,
 		&i.ActorType,
 		&i.ActorID,
 		&i.Details,
+		&i.Section,
+	)
+	return i, err
+}
+
+const markInboxReadByIssue = `-- name: MarkInboxReadByIssue :execrows
+UPDATE inbox_item SET read = true
+WHERE workspace_id = $1 AND recipient_type = 'member' AND recipient_id = $2
+  AND issue_id = $3 AND archived = false AND read = false
+`
+
+type MarkInboxReadByIssueParams struct {
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	RecipientID pgtype.UUID `json:"recipient_id"`
+	IssueID     pgtype.UUID `json:"issue_id"`
+}
+
+// Reading an issue outside the inbox (its page, a side peek, the Unread view)
+// reads its notifications too, so the inbox does not ask about the same issue
+// again (MUL-8588). Every unread row in the issue's group, not just the newest,
+// whatever its severity: opening the issue shows all of it, so an assignment,
+// review request or mention on it counts as seen (MUL-8618; this replaces the
+// MUL-8596 rule that kept those unread). Opening the row in the inbox does the
+// same through MarkInboxRead. Archived rows are left as they are, as in
+// MarkAllInboxRead, which also keeps the lookup on the partial index
+// idx_inbox_active_by_issue.
+func (q *Queries) MarkInboxReadByIssue(ctx context.Context, arg MarkInboxReadByIssueParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markInboxReadByIssue, arg.WorkspaceID, arg.RecipientID, arg.IssueID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markInboxUnread = `-- name: MarkInboxUnread :one
+UPDATE inbox_item SET read = false
+WHERE id = $1
+RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section
+`
+
+// Item-level, unlike MarkInboxRead: the inbox renders one row per issue
+// carrying that group's NEWEST item, and the group's read state is that item's
+// read state, so flipping the newest item is enough to make the row unread.
+// Flipping the whole group unread would resurrect older siblings the user
+// already dealt with and inflate CountUnreadInbox (which counts raw rows),
+// while changing nothing the UI shows.
+func (q *Queries) MarkInboxUnread(ctx context.Context, id pgtype.UUID) (InboxItem, error) {
+	row := q.db.QueryRow(ctx, markInboxUnread, id)
+	var i InboxItem
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RecipientType,
+		&i.RecipientID,
+		&i.Type,
+		&i.Severity,
+		&i.IssueID,
+		&i.Title,
+		&i.Body,
+		&i.Read,
+		&i.Archived,
+		&i.CreatedAt,
+		&i.ActorType,
+		&i.ActorID,
+		&i.Details,
+		&i.Section,
+	)
+	return i, err
+}
+
+const unarchiveInboxByIssue = `-- name: UnarchiveInboxByIssue :execrows
+UPDATE inbox_item SET archived = false
+WHERE workspace_id = $1 AND recipient_type = $2 AND recipient_id = $3 AND issue_id = $4 AND archived = true
+`
+
+type UnarchiveInboxByIssueParams struct {
+	WorkspaceID   pgtype.UUID `json:"workspace_id"`
+	RecipientType string      `json:"recipient_type"`
+	RecipientID   pgtype.UUID `json:"recipient_id"`
+	IssueID       pgtype.UUID `json:"issue_id"`
+}
+
+// Issue-level restore, mirroring ArchiveInboxByIssue: archiving one item
+// archives every sibling for the same issue, so unarchiving must bring the
+// whole group back. Leaves `read` untouched for the same reason as above.
+func (q *Queries) UnarchiveInboxByIssue(ctx context.Context, arg UnarchiveInboxByIssueParams) (int64, error) {
+	result, err := q.db.Exec(ctx, unarchiveInboxByIssue,
+		arg.WorkspaceID,
+		arg.RecipientType,
+		arg.RecipientID,
+		arg.IssueID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const unarchiveInboxItem = `-- name: UnarchiveInboxItem :one
+UPDATE inbox_item SET archived = false
+WHERE id = $1
+RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section
+`
+
+// Deliberately does not touch `read`: unarchiving restores an item to the main
+// inbox in the exact read/unread state it was archived in, so restoring an
+// unread item legitimately raises the unread badge again (MUL-3736).
+func (q *Queries) UnarchiveInboxItem(ctx context.Context, id pgtype.UUID) (InboxItem, error) {
+	row := q.db.QueryRow(ctx, unarchiveInboxItem, id)
+	var i InboxItem
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RecipientType,
+		&i.RecipientID,
+		&i.Type,
+		&i.Severity,
+		&i.IssueID,
+		&i.Title,
+		&i.Body,
+		&i.Read,
+		&i.Archived,
+		&i.CreatedAt,
+		&i.ActorType,
+		&i.ActorID,
+		&i.Details,
+		&i.Section,
 	)
 	return i, err
 }

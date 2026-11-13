@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Maximize2, Minimize2 } from "lucide-react";
+import { Maximize2, Minimize2 } from "@multica/ui/icons";
 import { useWorkspaceId } from "@multica/core/hooks";
 import { useCurrentMember } from "@multica/core/permissions";
 import { terminalMachineListOptions } from "@multica/core/runtimes/queries";
@@ -170,7 +170,7 @@ export function TerminalPage() {
                   d.daemonId === selected
                     ? "border-primary bg-primary/10 text-foreground"
                     : "border-border text-muted-foreground hover:bg-muted",
-                  !d.online && "cursor-not-allowed opacity-50",
+                  !d.online && "cursor-not-allowed text-faint-foreground",
                 )}
               >
                 <span

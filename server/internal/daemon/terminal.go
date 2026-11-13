@@ -66,7 +66,7 @@ type terminalManager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*terminalSession
-	sink     chan<- []byte // current WS write channel; nil when disconnected
+	sink     chan<- *wsOutbound // current WS write channel; nil when disconnected
 }
 
 func newTerminalManager(d *Daemon) *terminalManager {
@@ -79,7 +79,7 @@ func newTerminalManager(d *Daemon) *terminalManager {
 // setSink installs the WS write channel for the active connection. Passing nil
 // detaches it (on disconnect) and kills every live session — a terminal can't
 // survive its transport, and a dangling PTY would leak a process.
-func (m *terminalManager) setSink(sink chan<- []byte) {
+func (m *terminalManager) setSink(sink chan<- *wsOutbound) {
 	m.mu.Lock()
 	m.sink = sink
 	var doomed []*terminalSession
@@ -99,18 +99,20 @@ func (m *terminalManager) setSink(sink chan<- []byte) {
 // the frame rather than stalling a PTY read pump (terminal output is lossy by
 // nature; the user can scroll/redraw).
 func (m *terminalManager) send(msgType string, payload any) {
-	m.mu.Lock()
-	sink := m.sink
-	m.mu.Unlock()
-	if sink == nil {
-		return
-	}
 	frame, err := json.Marshal(protocol.Message{Type: msgType, Payload: marshalRaw(payload)})
 	if err != nil {
 		return
 	}
+	// Hold mu across the non-blocking send so setSink(nil) (which runs
+	// before close(writes)) cannot interleave and leave us sending on a
+	// closed channel.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sink == nil {
+		return
+	}
 	select {
-	case sink <- frame:
+	case m.sink <- &wsOutbound{data: frame}:
 	default:
 		m.d.logger.Debug("terminal frame dropped: writer backlog", "type", msgType)
 	}

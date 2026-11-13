@@ -21,10 +21,20 @@ vi.mock("@tanstack/react-query", async () => {
       }
       return { data: [], isLoading: false };
     },
+    useQueryClient: () => ({ invalidateQueries: vi.fn() }),
   };
 });
 
 vi.mock("@multica/core/hooks", () => ({ useWorkspaceId: () => "ws-1" }));
+
+// The page reads its tab from ?tab=; an empty query string lands on Usage.
+vi.mock("../../navigation", () => ({
+  useNavigation: () => ({
+    pathname: "/acme/usage",
+    searchParams: new URLSearchParams(),
+    replace: vi.fn(),
+  }),
+}));
 
 vi.mock("@multica/core/auth", () => {
   const state = () => ({ user: { timezone: "UTC" } });
