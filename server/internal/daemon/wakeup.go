@@ -143,7 +143,7 @@ func (d *Daemon) runTaskWakeupConnection(ctx context.Context, runtimeIDs []strin
 	defer d.clearWSHeartbeatAcks()
 
 	d.logger.Info("task wakeup websocket connected", "runtimes", len(runtimeIDs))
-	signalTaskWakeup(taskWakeups, "")
+	d.signalTaskWakeup(taskWakeups, "")
 	// A healthy reconnect is the strongest signal that a terminal callback
 	// stranded during an outage may now succeed. The buffered wakeup also
 	// preserves a connect that races replay-loop startup.
@@ -175,12 +175,6 @@ func (d *Daemon) runTaskWakeupConnection(ctx context.Context, runtimeIDs []strin
 	writes := make(chan *wsOutbound, writeBufSize)
 	writerDone := make(chan struct{})
 	go d.runWSWriter(conn, writes, writerDone)
-
-	// Expose this connection's write channel to the terminal manager so PTY
-	// output can flow back to the server. Detach (killing live sessions) is
-	// done in the teardown defer below, before close(writes), so no pump
-	// goroutine can send on a closed channel.
-	d.terminals.setSink(writes)
 
 	// Attach the generic WS RPC sender (MUL-4257) to this connection's write
 	// channel. Guarded so a Call racing teardown never sends on the closed
@@ -245,16 +239,12 @@ func (d *Daemon) runTaskWakeupConnection(ctx context.Context, runtimeIDs []strin
 		// A healthy WS connection lets the claim poller use a longer fallback
 		// interval. Wake it as soon as the connection drops so it immediately
 		// observes the detach and resumes the configured HTTP cadence.
-		signalTaskWakeup(taskWakeups, "")
+		d.signalTaskWakeup(taskWakeups, "")
 		sendMu.Lock()
 		sendClosed = true
 		sendMu.Unlock()
 		cancelHeartbeat()
 		<-hbDone
-		// Detach the terminal sink and kill live sessions BEFORE closing the
-		// writes channel: setSink(nil) clears the manager's reference under
-		// its mutex, so no pump goroutine can race a send onto a closed chan.
-		d.terminals.setSink(nil)
 		close(writes)
 		<-writerDone
 	}()
@@ -326,9 +316,10 @@ func (d *Daemon) sendWSHeartbeats(ctx context.Context, runtimeIDs []string, writ
 		frame, err := json.Marshal(protocol.Message{
 			Type: protocol.EventDaemonHeartbeat,
 			Payload: marshalRaw(protocol.DaemonHeartbeatRequestPayload{
-				RuntimeID:           rid,
-				SupportsBatchImport: true,
-				SubagentReport:      d.buildSubagentReport(rid),
+				RuntimeID:            rid,
+				SupportsBatchImport:  true,
+				SupportsQueuedUpdate: true,
+				SubagentReport:       d.buildSubagentReport(rid),
 			}),
 		})
 		if err != nil {
@@ -420,7 +411,7 @@ func (d *Daemon) readTaskWakeupMessagesForConnection(conn *websocket.Conn, taskW
 			if payload.RuntimeID != "" {
 				d.logger.Debug("task wakeup received", "runtime_id", payload.RuntimeID, "task_id", payload.TaskID)
 			}
-			signalTaskWakeup(taskWakeups, payload.RuntimeID)
+			d.signalTaskWakeup(taskWakeups, payload.RuntimeID)
 		case protocol.EventDaemonTaskSupplementAvailable:
 			var payload protocol.TaskAvailablePayload
 			if err := json.Unmarshal(msg.Payload, &payload); err != nil {
@@ -474,31 +465,6 @@ func (d *Daemon) readTaskWakeupMessagesForConnection(conn *websocket.Conn, taskW
 				continue
 			}
 			d.wsRPC.deliver(resp)
-		case protocol.EventTerminalOpen:
-			var p protocol.TerminalOpenPayload
-			if err := json.Unmarshal(msg.Payload, &p); err != nil {
-				d.logger.Debug("terminal open invalid payload", "error", err)
-				continue
-			}
-			d.terminals.handleOpen(p)
-		case protocol.EventTerminalStdin:
-			var p protocol.TerminalStdinPayload
-			if err := json.Unmarshal(msg.Payload, &p); err != nil {
-				continue
-			}
-			d.terminals.handleStdin(p)
-		case protocol.EventTerminalResize:
-			var p protocol.TerminalResizePayload
-			if err := json.Unmarshal(msg.Payload, &p); err != nil {
-				continue
-			}
-			d.terminals.handleResize(p)
-		case protocol.EventTerminalClose:
-			var p protocol.TerminalClosePayload
-			if err := json.Unmarshal(msg.Payload, &p); err != nil {
-				continue
-			}
-			d.terminals.handleClose(p)
 		}
 	}
 }
@@ -535,10 +501,28 @@ func (d *Daemon) handleRuntimeProfilesChanged(payload protocol.RuntimeProfilesCh
 	}
 }
 
-func signalTaskWakeup(taskWakeups chan<- taskWakeup, runtimeID string) {
+// signalTaskWakeup delivers a targeted (or catch-up) task wakeup to the poller.
+// For a targeted wakeup the runtime id is the #7452 force-recheck signal, so it
+// is recorded in the woken set BEFORE the send is attempted. Recording after the
+// send would race: the `default` branch is only reached because a nudge is
+// already queued, and between a failed send and a late note the poller can
+// consume that queued nudge AND drain the woken set — stranding the id in a set
+// nobody will drain, with no nudge left to trigger a claim, until the next
+// scheduled poll. Recording first is strictly safe: if a drain races in, it
+// picks the id up and the subsequent nudge is merely redundant. The channel is a
+// coalescing nudge, so a full channel already carries a pending wakeup that will
+// drive the next claim, where the runtime is now forced. A catch-up wakeup
+// (empty runtimeID) has nothing to preserve.
+func (d *Daemon) signalTaskWakeup(taskWakeups chan<- taskWakeup, runtimeID string) {
+	if runtimeID != "" {
+		d.noteWokenRuntime(runtimeID)
+	}
 	select {
 	case taskWakeups <- taskWakeup{runtimeID: runtimeID}:
 	default:
+		if runtimeID != "" {
+			d.logger.Debug("task wakeup channel full; coalesced runtime into force-recheck set", "runtime_id", runtimeID)
+		}
 	}
 }
 

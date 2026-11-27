@@ -294,7 +294,7 @@ func (h *Hub) forgetRuntimeGoneSeen(eventID string) {
 // runtimeID is one of identity.RuntimeIDs (the connection's authenticated
 // scope) and return the ack payload to send back. Returning an error skips
 // the ack and is logged at debug level.
-type HeartbeatHandler func(ctx context.Context, identity ClientIdentity, runtimeID string, supportsBatchImport bool, subagentReport *protocol.DaemonHeartbeatSubagentReport) (*protocol.DaemonHeartbeatAckPayload, error)
+type HeartbeatHandler func(ctx context.Context, identity ClientIdentity, runtimeID string, req protocol.DaemonHeartbeatRequestPayload) (*protocol.DaemonHeartbeatAckPayload, error)
 
 // RPCHandler processes a generic daemon:rpc_request (MUL-4257). It dispatches
 // on method (e.g. "tasks.claim"), scoping work to identity (DaemonID +
@@ -316,21 +316,6 @@ type MessageKindRecorder interface {
 	RecordDaemonWSMessageReceived(kind string)
 }
 
-// TerminalFrameHandler is invoked for each inbound terminal:* frame a daemon
-// sends back (stdout/exit/error). The bridge routes it to the browser session
-// keyed by the payload's session_id. A nil handler drops terminal frames.
-//
-// We route on runtime_id, not daemon_id: a daemon authenticates the WS with a
-// user/CLI token, so identity.DaemonID is frequently empty — the only reliable
-// per-connection key the hub indexes is the runtime set (byRuntime). The
-// session_id (a server-minted UUID handed only to the target daemon) is the
-// real routing capability for inbound frames.
-type TerminalFrameHandler func(msgType string, payload json.RawMessage)
-
-// TerminalDisconnectHandler is invoked for each runtime whose last connection
-// dropped, so the bridge can close any browser terminals bound to it.
-type TerminalDisconnectHandler func(runtimeID string)
-
 // Hub keeps daemon WebSocket connections indexed by runtime ID. Messages are
 // best-effort wakeup hints; the daemon still uses HTTP claim for correctness.
 type Hub struct {
@@ -348,10 +333,6 @@ type Hub struct {
 
 	hbMu        sync.RWMutex
 	onHeartbeat HeartbeatHandler
-
-	termMu         sync.RWMutex
-	onTerminal     TerminalFrameHandler
-	onTerminalGone TerminalDisconnectHandler
 
 	rpcMu sync.RWMutex
 	onRPC RPCHandler
@@ -396,67 +377,6 @@ func (h *Hub) heartbeatHandler() HeartbeatHandler {
 	h.hbMu.RLock()
 	defer h.hbMu.RUnlock()
 	return h.onHeartbeat
-}
-
-// SetTerminalHandlers installs the callbacks used to relay terminal:* frames
-// from daemons to browser sessions and to clean up on daemon disconnect.
-// Either may be nil to disable that path.
-func (h *Hub) SetTerminalHandlers(frame TerminalFrameHandler, gone TerminalDisconnectHandler) {
-	if h == nil {
-		return
-	}
-	h.termMu.Lock()
-	h.onTerminal = frame
-	h.onTerminalGone = gone
-	h.termMu.Unlock()
-}
-
-func (h *Hub) terminalFrameHandler() TerminalFrameHandler {
-	h.termMu.RLock()
-	defer h.termMu.RUnlock()
-	return h.onTerminal
-}
-
-func (h *Hub) terminalDisconnectHandler() TerminalDisconnectHandler {
-	if h == nil {
-		return nil
-	}
-	h.termMu.RLock()
-	defer h.termMu.RUnlock()
-	return h.onTerminalGone
-}
-
-// SendToRuntime delivers a frame to a single live connection serving
-// runtimeID. Returns false when no connection exists or the candidate's send
-// buffer is full. Used by the terminal bridge to push open/stdin/resize/close
-// frames to the daemon hosting that runtime.
-func (h *Hub) SendToRuntime(runtimeID string, frame []byte) bool {
-	if h == nil || runtimeID == "" {
-		return false
-	}
-	h.mu.RLock()
-	var target *client
-	for c := range h.byRuntime[runtimeID] {
-		target = c
-		break
-	}
-	h.mu.RUnlock()
-	if target == nil {
-		return false
-	}
-	return target.trySend(frame)
-}
-
-// RuntimeConnected reports whether at least one live connection serves
-// runtimeID. The terminal bridge uses this to fail an open fast with a clear
-// error rather than spawning a session that can never reach the daemon.
-func (h *Hub) RuntimeConnected(runtimeID string) bool {
-	if h == nil || runtimeID == "" {
-		return false
-	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.byRuntime[runtimeID]) > 0
 }
 
 // SetRPCHandler installs the callback used for daemon:rpc_request frames
@@ -980,14 +900,12 @@ func (h *Hub) unregister(c *client) {
 		return
 	}
 	delete(h.clients, c)
-	var emptiedRuntimes []string
 	c.runtimeMu.RLock()
 	for runtimeID := range c.runtimes {
 		if conns := h.byRuntime[runtimeID]; conns != nil {
 			delete(conns, c)
 			if len(conns) == 0 {
 				delete(h.byRuntime, runtimeID)
-				emptiedRuntimes = append(emptiedRuntimes, runtimeID)
 			}
 		}
 	}
@@ -1016,16 +934,6 @@ func (h *Hub) unregister(c *client) {
 	total := len(h.clients)
 	h.mu.Unlock()
 
-	// Notify the terminal bridge for each runtime whose last connection just
-	// dropped, so it can close any browser terminals bound to it.
-	if len(emptiedRuntimes) > 0 {
-		if fn := h.terminalDisconnectHandler(); fn != nil {
-			for _, rid := range emptiedRuntimes {
-				fn(rid)
-			}
-		}
-	}
-
 	M.DisconnectsTotal.Add(1)
 	M.ActiveConnections.Add(-1)
 	slog.Info("daemon websocket disconnected",
@@ -1047,6 +955,9 @@ func (c *client) readPump() {
 		c.conn.Close()
 	}()
 
+	// Read limit sized for heartbeats carrying a machine's full Claude
+	// subagent snapshot (bodies included), well above daemon:rpc_request
+	// frames with a full runtime_id set (MUL-4257).
 	c.conn.SetReadLimit(2 * 1024 * 1024)
 	c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error {
@@ -1085,10 +996,6 @@ func (c *client) handleFrame(raw []byte) {
 	switch msg.Type {
 	case protocol.EventDaemonHeartbeat:
 		c.handleHeartbeatFrame(msg.Payload)
-	case protocol.EventTerminalStdout, protocol.EventTerminalExit, protocol.EventTerminalError:
-		if fn := c.hub.terminalFrameHandler(); fn != nil {
-			fn(msg.Type, msg.Payload)
-		}
 	case protocol.EventDaemonRPCRequest:
 		c.handleRPCFrame(msg.Payload)
 	default:
@@ -1211,7 +1118,7 @@ func (c *client) handleHeartbeatFrame(raw json.RawMessage) {
 	// that keeps the HTTP heartbeat from putting a per-call timeout on
 	// PopPending. The natural bound is the read pump's lifetime (the conn
 	// closes if the daemon goes away) plus Redis's own server-side limits.
-	ack, err := handler(context.Background(), c.identity, payload.RuntimeID, payload.SupportsBatchImport, payload.SubagentReport)
+	ack, err := handler(context.Background(), c.identity, payload.RuntimeID, payload)
 	if err != nil {
 		slog.Warn("daemon websocket heartbeat handler failed",
 			"error", err,
